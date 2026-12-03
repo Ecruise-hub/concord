@@ -1,0 +1,3312 @@
+openapi: 3.1.0
+info:
+  title: Concord HTTP API
+  version: 0.1.0
+  summary: "Reconciliation of tokenized securities on Stellar against the official register."
+  description: |
+    The HTTP API behind the Concord dashboard. It is the only interface the dashboard uses, and
+    every route below is served by the same process as the indexer. The reference is generated
+    from and checked against `services/api/src/api.ts` and `services/api/src/auth-api.ts`; the
+    routes it describes are exactly the routes those files register.
+
+    Concord never signs, submits or moves anything on the chain. Every request reads the ledger,
+    the uploaded books, or both. Nothing here needs or accepts a Stellar secret key.
+
+    ## Authentication
+
+    A session is a cookie, not a bearer token. Signing in sets it and signing out clears it.
+    The cookie is `__Host-concord_session` when `CONCORD_PUBLIC_URL` is https, and
+    `concord_session` otherwise. It is `HttpOnly`, `SameSite=Strict`, lasts 30 days and is
+    extended while it is used. A session can read and act on only the workspace it was started
+    for; `POST /api/auth/switch-org` starts a new session for another one the same account
+    belongs to.
+
+    Every workspace route needs the cookie. One that is missing, expired or ended answers
+    `401` with `{"error": "Sign in to continue."}`. The dashboard turns that into its sign-in
+    page.
+
+    ## Same-origin requests
+
+    The session rides in a cookie, so every state-changing request must prove it came from the
+    Concord pages. A non-`GET`, non-`HEAD`, non-`OPTIONS` request is refused with `403` unless
+    it carries `Sec-Fetch-Site: same-origin`, or, when that header is absent, an `Origin`
+    header equal to `CONCORD_PUBLIC_URL`. There is no CORS: browsers never send a preflight
+    that would succeed, and `OPTIONS` is not answered.
+
+    ## The workspace header
+
+    Every workspace route also reads `x-concord-org`, the workspace id the tab is showing.
+    When the header is present and does not match the session's workspace, the request is
+    refused with `409` so a tab left open on another workspace cannot act on this one. The
+    dashboard sends it with every call. Omitting it is allowed.
+
+    ## Request bodies
+
+    A request body must be `Content-Type: application/json` and a JSON object; anything else,
+    including a JSON array, is `400` with `{"error": "request body must be JSON"}`. Limits are
+    16 KiB on `/api/auth/*`, 128 KiB elsewhere, and 10 MiB on the three book imports
+    (`registers`, `journal`, `instructions`). A larger body is `413`.
+
+    ## Responses and errors
+
+    Every `/api/*` response carries `Cache-Control: no-store`. JSON responses are
+    `application/json`; CSV downloads are `text/csv; charset=utf-8`. An error is always
+    `{"error": "<sentence to show the user>"}`.
+
+    | Status | Meaning |
+    |---|---|
+    | `400` | The request is well-formed but cannot be honoured: a field is missing or invalid, a date cannot be parsed, a CSV has no usable rows, or the chain cannot serve the request (`Invalid`, `Rejected`). |
+    | `401` | No session, or the sign-in details are wrong. |
+    | `403` | Not allowed: signed in but not a workspace owner where one is required, the request is not same-origin, or a sign-up code is needed or wrong. |
+    | `404` | The workspace, asset, register, run, action or route does not exist. |
+    | `409` | `x-concord-org` names another workspace, or an account with that email already exists. |
+    | `413` | The request body is over its limit. |
+    | `429` | Rate limited. The response carries `Retry-After` in seconds. |
+    | `500` | An unexpected error. The message is deliberately generic; the detail is in the server log. |
+    | `502` | Stellar RPC or Horizon could not be reached, or answered with an error. |
+
+    ## Conventions
+
+    - **Amounts** are decimal strings in whole units, not the asset's smallest unit. They are
+      never rounded silently: more precision than the asset carries is refused.
+    - **Times** are ISO-8601 strings with a timezone, for example `2026-10-06T21:00:00Z`.
+    - **`ASSET`** in a path is a contract id, or an asset code when exactly one watched asset
+      in the workspace carries that code (case-insensitive). Two assets with the same code make
+      the request fail with `400` and ask for the contract id.
+    - **`network`** is `mainnet` or `testnet`, and only the networks the server serves.
+    - **Owner-only routes** are `POST` and `DELETE /api/org/invites*`, `PATCH` and
+      `DELETE /api/org/members/{userId}` when removing someone else, `PATCH` and
+      `DELETE /api/org`, and `DELETE /api/assets/{id}`. A member gets `403`.
+    - **Rate limits** are per user for workspace routes and per client address for auth
+      routes. The lookup allows 30 a minute; watching and rebuilding allow 20 a ten minutes;
+      syncing allows 60 a ten minutes.
+  license:
+    name: MIT
+    identifier: MIT
+servers:
+  - url: /
+    description: "The same origin as the dashboard, which is what the cookie requires."
+  - url: http://127.0.0.1:4400
+    description: "The local default, `pnpm start`."
+tags:
+  - name: Health
+    description: "Whether the process and the identity store answer."
+  - name: Auth
+    description: "Accounts, sessions, invitations, password reset and Google sign-in."
+  - name: Workspace
+    description: "The workspace, its members and its invitations."
+  - name: Assets
+    description: "Watched assets, their holdings and their indexed events."
+  - name: Books
+    description: "Register, journal and instruction imports, and their templates."
+  - name: Reconciliation
+    description: "Position and movement reconciliations against a register."
+  - name: Corporate actions
+    description: "Dividends, splits and redemptions, and their reconciliation."
+  - name: Controls
+    description: "The freeze, authorisation and clawback log."
+  - name: Break notes
+    description: "Acknowledging, resolving and reopening a break."
+  - name: Audit export
+    description: "The audit pack, as JSON or one section as CSV."
+
+security:
+  - sessionCookie: []
+
+paths:
+  /api/health:
+    get:
+      tags: [Health]
+      operationId: getHealth
+      summary: "Liveness of the process"
+      description: |
+        Answers while the process is up and the identity store can be read. It reads
+        `control.db`, so a locked or missing database file fails here.
+      security: []
+      responses:
+        "200":
+          description: "The process is up."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ok]
+                properties:
+                  ok:
+                    type: boolean
+                    const: true
+                additionalProperties: false
+
+  /api/auth/config:
+    get:
+      tags: [Auth]
+      operationId: getAuthConfig
+      summary: "What this server offers at sign-in"
+      description: |
+        Read by the sign-in page before anyone is signed in: whether a workspace can be
+        created freely or needs an operator's code, whether Google sign-in is set up, whether
+        the host loses data on restart, and which networks can be watched.
+      security: []
+      responses:
+        "200":
+          description: "The settings the dashboard needs."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuthConfig"
+              example:
+                signup: code
+                google: false
+                ephemeral: false
+                networks: [mainnet, testnet]
+                defaultNetwork: mainnet
+
+  /api/auth/me:
+    get:
+      tags: [Auth]
+      operationId: getMe
+      summary: "The signed-in account"
+      description: "The account, the workspace it is signed in to, its role and the other workspaces it belongs to."
+      responses:
+        "200":
+          description: "The signed-in account and workspace."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /api/auth/session:
+    get:
+      tags: [Auth]
+      operationId: getSession
+      summary: "The signed-in account, or nothing"
+      description: |
+        What the dashboard asks on load. Being signed out is an ordinary answer here, not an
+        error: it answers `200` with `{"me": null}`.
+      security: []
+      responses:
+        "200":
+          description: "Either the signed-in account or `null`."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [me]
+                properties:
+                  me:
+                    oneOf:
+                      - $ref: "#/components/schemas/Me"
+                      - type: "null"
+                additionalProperties: false
+
+  /api/auth/signup:
+    post:
+      tags: [Auth]
+      operationId: signUp
+      summary: "Create an account and its first workspace"
+      description: |
+        Creates a user, a workspace it owns, a password credential and a session. When
+        `CONCORD_SIGNUP=code`, `code` must be a one-time code from `pnpm concord signup-code`;
+        the code is spent by this request. When `CONCORD_SIGNUP=open`, `code` is ignored.
+
+        A password needs 10 to 200 characters and cannot be the email address. Names are
+        trimmed and limited to 80 characters.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SignUp"
+      responses:
+        "201":
+          description: "The account is created and signed in."
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/auth/signin:
+    post:
+      tags: [Auth]
+      operationId: signIn
+      summary: "Sign in with email and password"
+      description: |
+        Starts a session on the account's first workspace. Twenty attempts per client address
+        are allowed every ten minutes; ten failures for one email address lock that address
+        out for fifteen minutes, even from another address.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email, password]
+              properties:
+                email:
+                  type: string
+                  format: email
+                password:
+                  type: string
+                  minLength: 1
+              additionalProperties: false
+      responses:
+        "200":
+          description: "Signed in."
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "Wrong email or password. The message does not say which."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: Wrong email or password.
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/auth/signout:
+    post:
+      tags: [Auth]
+      operationId: signOut
+      summary: "End the session"
+      description: "Clears the session cookie and deletes the session row. Answers `200` even when no session was sent."
+      security: []
+      responses:
+        "200":
+          description: "Signed out."
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/auth/password:
+    post:
+      tags: [Auth]
+      operationId: changePassword
+      summary: "Change the password of the signed-in account"
+      description: |
+        Sets a new password. `current` is checked when the account already has a password; an
+        account that signed up with Google only needs `next`. The session continues.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [next]
+              properties:
+                current:
+                  type: string
+                next:
+                  type: string
+                  minLength: 10
+                  maxLength: 200
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The password is changed."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/auth/switch-org:
+    post:
+      tags: [Auth]
+      operationId: switchWorkspace
+      summary: "Start a session on another workspace"
+      description: |
+        Replaces the session cookie with one for `orgId`, which the account must belong to.
+        The answer is the account in its new workspace.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [orgId]
+              properties:
+                orgId:
+                  type: string
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The session now names the other workspace."
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/auth/invites/lookup:
+    post:
+      tags: [Auth]
+      operationId: lookupInvite
+      summary: "What an invitation link is for"
+      description: |
+        Reads an invitation token from the link, without accepting it. Tells the invitee which
+        workspace, which email and which role it names, and whether that email already has an
+        account. Twenty lookups per client address are allowed every ten minutes.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The invitation is valid."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InviteLookup"
+        "400":
+          description: "The invitation is unknown, accepted or expired."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: This invitation is no longer valid. Ask for a new one.
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/auth/invites/accept:
+    post:
+      tags: [Auth]
+      operationId: acceptInvite
+      summary: "Join the workspace an invitation names"
+      description: |
+        For someone new: creates the account from `name` and `password` and starts its session.
+        For someone who already has an account with the invited address: they must already be
+        signed in as that account, and the invitation is added to it; a link alone never adds a
+        password to or opens an existing account. Answers `201` for a new account and `200`
+        when an existing session moves to the workspace.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token]
+              properties:
+                token:
+                  type: string
+                name:
+                  type: string
+                  maxLength: 80
+                  description: "Required for a new account."
+                password:
+                  type: string
+                  minLength: 10
+                  maxLength: 200
+                  description: "Required for a new account."
+              additionalProperties: false
+      responses:
+        "200":
+          description: "An existing account joined the workspace; the session still names it."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "201":
+          description: "A new account is created and signed in."
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          description: "The invitation is for an account that exists, and the session is not signed in as it."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/auth/reset:
+    post:
+      tags: [Auth]
+      operationId: resetPassword
+      summary: "Set a password from a reset link"
+      description: |
+        Uses the token from a link printed by `pnpm concord reset-link EMAIL`. The link works
+        once and expires after one day. The account is signed in afterwards. Twenty attempts
+        per client address are allowed every ten minutes.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [token, password]
+              properties:
+                token:
+                  type: string
+                password:
+                  type: string
+                  minLength: 10
+                  maxLength: 200
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The password is set and the account is signed in."
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/auth/google/start:
+    get:
+      tags: [Auth]
+      operationId: startGoogleSignIn
+      summary: "Begin Google sign-in"
+      description: |
+        Redirects to Google with PKCE and a signed state cookie. `invite` and `code` are carried
+        through the round trip so a new account can be created from an invitation or a sign-up
+        code. `link=1` connects Google to the signed-in account instead of signing in, which
+        needs the session cookie.
+
+        The state cookie is `__Host-concord_oauth` on https and `concord_oauth` otherwise, is
+        `HttpOnly`, `SameSite=Lax` (it must survive the navigation back from Google) and lasts
+        ten minutes. Thirty starts per client address are allowed every ten minutes.
+      security:
+        - sessionCookie: []
+        - {}
+      parameters:
+        - name: invite
+          in: query
+          schema:
+            type: string
+            maxLength: 200
+          description: "Invitation token to carry through the round trip."
+        - name: code
+          in: query
+          schema:
+            type: string
+            maxLength: 200
+          description: "Sign-up code to carry through the round trip."
+        - name: link
+          in: query
+          schema:
+            type: string
+          description: "Any value connects Google to the signed-in account."
+      responses:
+        "302":
+          description: "Redirect to Google's consent page. The state cookie is set."
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+            Set-Cookie:
+              $ref: "#/components/headers/OAuthCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          description: "Google sign-in is not configured on this server."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+              example:
+                error: Google sign-in is not set up on this server.
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/auth/google/callback:
+    get:
+      tags: [Auth]
+      operationId: googleCallback
+      summary: "Finish Google sign-in"
+      description: |
+        Google redirects here. The callback checks the signed state cookie and the ID token's
+        issuer, audience, nonce and expiry, then either starts a session or, for `link`, attaches
+        Google to the signed-in account. Every outcome is a redirect to the dashboard, with
+        `?error=` on failure: `google_cancelled`, `google_failed`, `google_exists`,
+        `google_mismatch`, `google_unverified` or `signup_code`. The session cookie is set on
+        success.
+      security: []
+      parameters:
+        - name: code
+          in: query
+          schema:
+            type: string
+        - name: state
+          in: query
+          schema:
+            type: string
+        - name: error
+          in: query
+          schema:
+            type: string
+          description: "Set when the person cancelled at Google."
+      responses:
+        "302":
+          description: "Redirect back to the dashboard, with the outcome in the fragment or query."
+          headers:
+            Location:
+              $ref: "#/components/headers/Location"
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+        "404":
+          description: "Google sign-in is not configured on this server."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /api/org/members:
+    get:
+      tags: [Workspace]
+      operationId: listMembers
+      summary: "Members and pending invitations"
+      description: |
+        The people in the workspace, oldest membership first, and the invitations that have not
+        been accepted. Invitations are listed only for an owner; a member sees an empty `invites`.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+      security:
+        - sessionCookie: []
+      responses:
+        "200":
+          description: "The team."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Team"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/org/invites:
+    post:
+      tags: [Workspace]
+      operationId: createInvite
+      summary: "Invite someone"
+      description: |
+        Owner only. Creates an invitation and returns its link once; the token is not stored in
+        a recoverable form, so the link cannot be shown again. A fresh invitation for the same
+        address replaces the pending one. Concord sends no email: pass the link on yourself.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [email]
+              properties:
+                email:
+                  type: string
+                  format: email
+                role:
+                  type: string
+                  enum: [owner, member]
+                  default: member
+              additionalProperties: false
+      responses:
+        "201":
+          description: "The invitation and its one-time link."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/CreatedInvite"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/org/invites/{inviteId}:
+    delete:
+      tags: [Workspace]
+      operationId: revokeInvite
+      summary: "Revoke an invitation"
+      description: |
+        Owner only. Deletes a pending invitation. An invitation that is already accepted or does
+        not exist is not an error: the route answers `200` either way.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/InviteId"
+      responses:
+        "200":
+          description: "The invitation is gone."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/org/members/{userId}:
+    patch:
+      tags: [Workspace]
+      operationId: setMemberRole
+      summary: "Change someone's role"
+      description: "Owner only. A workspace must keep at least one owner, so the last owner cannot become a member."
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/UserId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role:
+                  type: string
+                  enum: [owner, member]
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The role is changed."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+    delete:
+      tags: [Workspace]
+      operationId: removeMember
+      summary: "Remove someone, or leave"
+      description: |
+        Anyone may remove themselves; removing someone else takes an owner. A workspace must
+        keep an owner, so the last one cannot be removed. An account left with no workspace is
+        deleted, and its sessions with it.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/UserId"
+      responses:
+        "200":
+          description: "The person is no longer in the workspace."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/org:
+    patch:
+      tags: [Workspace]
+      operationId: renameWorkspace
+      summary: "Rename the workspace"
+      description: "Owner only. Answers the account in its workspace, with the new name."
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name:
+                  type: string
+                  maxLength: 80
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The renamed workspace, as the account sees it."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Me"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+    delete:
+      tags: [Workspace]
+      operationId: deleteWorkspace
+      summary: "Delete the workspace"
+      description: |
+        Owner only, and irreversible: deletes the workspace's row, its memberships and
+        invitations, and every asset, book, run, action and note in its database file. `confirm`
+        must be the workspace's exact name. Ends the session and its cookie.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [confirm]
+              properties:
+                confirm:
+                  type: string
+                  description: "The workspace's exact name."
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The workspace is deleted."
+          headers:
+            Set-Cookie:
+              $ref: "#/components/headers/SessionCookie"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/overview:
+    get:
+      tags: [Assets]
+      operationId: getOverview
+      summary: "Every watched asset, with its headline figures"
+      description: "The dashboard's list. Each asset carries its supply, holder count, indexed event count and open breaks."
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - name: network
+          in: query
+          schema:
+            $ref: "#/components/schemas/Network"
+          description: "Limit the list to one network. Anything else lists both."
+      responses:
+        "200":
+          description: "The networks and the assets."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Overview"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/lookup:
+    get:
+      tags: [Assets]
+      operationId: lookupAsset
+      summary: "Find classic assets by code"
+      description: |
+        Searches Horizon for classic assets with this code, most widely held first, so the
+        dashboard can offer issuers to watch. Thirty lookups a minute are allowed per user. This
+        calls the network, so an unreachable Stellar endpoint is `502`.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - name: network
+          in: query
+          required: true
+          schema:
+            $ref: "#/components/schemas/Network"
+        - name: code
+          in: query
+          required: true
+          schema:
+            type: string
+            pattern: "^[A-Za-z0-9]{1,12}$"
+          description: "The asset code."
+      responses:
+        "200":
+          description: "Matching assets, most widely held first."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Candidate"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /api/assets:
+    post:
+      tags: [Assets]
+      operationId: watchAsset
+      summary: "Watch an asset"
+      description: |
+        Records the asset and starts indexing it. A classic asset is `CODE:ISSUER` and takes
+        opening balances from every trustline's balance from Horizon, unless `baseline` is
+        `false`, in which case it starts at the oldest ledger the RPC retains. A Soroban token is
+        its contract id; it has no opening balances, so its history starts at the oldest retained
+        ledger unless `fromLedger` is given. A contract id that wraps a classic asset is watched
+        as that classic asset.
+
+        The call returns once the asset is recorded; opening balances and the first pass happen
+        in the background, so the returned asset may still be `indexing`. A failure in that
+        background pass is recorded on the asset as `syncError` rather than returned here.
+
+        Twenty watches are allowed per user in ten minutes, and a workspace may watch
+        `CONCORD_MAX_ASSETS_PER_ORG` assets (default 20).
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/WatchRequest"
+      responses:
+        "201":
+          description: "The asset is now watched."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssetSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /api/assets/{id}:
+    parameters:
+      - $ref: "#/components/parameters/ConcordOrg"
+      - $ref: "#/components/parameters/AssetRef"
+    get:
+      tags: [Assets]
+      operationId: getAsset
+      summary: "One watched asset"
+      description: "The asset with its headline figures."
+      responses:
+        "200":
+          description: "The asset."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssetSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+    patch:
+      tags: [Assets]
+      operationId: updateAsset
+      summary: "Rename an asset or change the ignored addresses"
+      description: |
+        Updates the display name and the addresses left out of reconciliation, such as the
+        issuer's treasury. Omitting a field leaves it unchanged; `ignore` replaces the list.
+        Answers the asset record itself, not the summary.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name:
+                  type: string
+                  maxLength: 120
+                ignore:
+                  type: array
+                  maxItems: 500
+                  items:
+                    type: string
+                    maxLength: 80
+              additionalProperties: false
+      responses:
+        "200":
+          description: "The updated asset record."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssetRecord"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+    delete:
+      tags: [Assets]
+      operationId: unwatchAsset
+      summary: "Stop watching an asset"
+      description: |
+        Owner only. Waits for a pass already running, then deletes the asset, its indexed
+        events and every book, run, action and note uploaded against it. Irreversible.
+      responses:
+        "200":
+          description: "The asset is gone."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/assets/{id}/sync:
+    post:
+      tags: [Assets]
+      operationId: syncAsset
+      summary: "Pull new events"
+      description: |
+        Runs one indexing pass and returns how many events it added. The server also does this
+        on a timer (`CONCORD_SYNC_INTERVAL`). Sixty syncs are allowed per user in ten minutes.
+
+        A pass fails with `400` when the stored cursor has fallen out of the RPC's retention
+        (events in between are lost and the asset needs a rebuild), or when the network's ledger
+        is now behind the asset's history (the network was reset and the asset should be
+        unwatched). A failed pass is also recorded on the asset as `syncError`.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      responses:
+        "200":
+          description: "The pass finished."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [added]
+                properties:
+                  added:
+                    type: integer
+                    minimum: 0
+                additionalProperties: false
+              example:
+                added: 42
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+        "502":
+          $ref: "#/components/responses/BadGateway"
+
+  /api/assets/{id}/rebuild:
+    post:
+      tags: [Assets]
+      operationId: rebuildAsset
+      summary: "Rebuild an asset's history"
+      description: |
+        Throws away the indexed events and opening balances and indexes again from fresh opening
+        balances (classic) or the oldest retained ledger (contract token). Uploaded books, past
+        runs and sign-offs stay. This is the way out of a gap left by the indexer being down for
+        longer than the RPC keeps events.
+
+        Returns at once with the asset in `indexing`; the pass runs in the background and a
+        failure is recorded as `syncError`. Twenty rebuilds are allowed per user in ten minutes.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      responses:
+        "200":
+          description: "The asset is rebuilding."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AssetSummary"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /api/assets/{id}/holdings:
+    get:
+      tags: [Assets]
+      operationId: getHoldings
+      summary: "On-chain holders at a point in time"
+      description: |
+        Replays the indexed events to `asOf` (or to the last sync) and returns every holder
+        with its balance, share of supply, authorisation status and whether it is ignored.
+        `incomplete` names holders whose balance went negative, which means the indexed history
+        does not reach back far enough for them.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+        - name: asOf
+          in: query
+          schema:
+            type: string
+            format: date-time
+          description: "Point in time. Defaults to the last sync."
+      responses:
+        "200":
+          description: "The holdings."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Holdings"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/assets/{id}/events:
+    get:
+      tags: [Assets]
+      operationId: listEvents
+      summary: "Indexed ledger events"
+      description: |
+        Newest first. `kind` filters to one CAP-67 event type, `address` to events sent from or
+        received by an address, and `before` continues from a previous page by naming the last
+        event id it returned. `limit` defaults to 100 and is clamped to 1..1000.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+        - name: kind
+          in: query
+          schema:
+            $ref: "#/components/schemas/EventKind"
+        - name: address
+          in: query
+          schema:
+            type: string
+          description: "An account address."
+        - name: limit
+          in: query
+          schema:
+            type: integer
+            minimum: 1
+            maximum: 1000
+            default: 100
+        - name: before
+          in: query
+          schema:
+            type: string
+          description: "Return events whose id is lower than this one."
+      responses:
+        "200":
+          description: "The events, newest first."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/ChainEvent"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/templates/{kind}:
+    get:
+      tags: [Books]
+      operationId: getTemplate
+      summary: "A blank CSV template"
+      description: |
+        A one-line CSV with the header the import expects, as a download. `kind` is `register`,
+        `journal` or `instructions`, with or without a trailing `.csv`. An unknown kind is
+        `404`. The columns are the ones the README lists under **Input files**.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - name: kind
+          in: path
+          required: true
+          schema:
+            type: string
+            enum: [register, journal, instructions, register.csv, journal.csv, instructions.csv]
+      responses:
+        "200":
+          description: "The template."
+          headers:
+            Content-Disposition:
+              $ref: "#/components/headers/ContentDisposition"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            text/csv:
+              schema:
+                type: string
+              example: |
+                holder_id,units,holder_name,account,status
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/assets/{id}/registers:
+    get:
+      tags: [Books]
+      operationId: listRegisters
+      summary: "Uploaded registers"
+      description: "Newest as-of first, each with its row count, rejected rows and digest."
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      responses:
+        "200":
+          description: "The registers."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RegisterFile"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+    post:
+      tags: [Books]
+      operationId: importRegister
+      summary: "Import a register and reconcile it"
+      description: |
+        Imports a register export (CSV) for the asset, valid as of `asOf`, then reconciles it
+        against the chain at that time unless `reconcile` is `false`. Rows that cannot be read
+        are listed in `issues` with their line number and skipped; the rest are loaded. A file
+        with no usable rows is `400`.
+
+        Every call adds a new register; importing the same file twice creates two. `source` is
+        free text recorded on the import, defaulting to `upload`. The body limit is 10 MiB, and
+        the chain is refreshed first, so a chain failure becomes a warning on the run rather
+        than an error here.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csv, asOf]
+              properties:
+                csv:
+                  type: string
+                  description: "The register CSV, with a header row."
+                asOf:
+                  type: string
+                  format: date-time
+                  description: "The time the register is true for."
+                source:
+                  type: string
+                  maxLength: 200
+                  description: "What the file came from. Defaults to `upload`."
+                reconcile:
+                  type: boolean
+                  default: true
+                  description: "Reconcile as part of the import."
+              additionalProperties: false
+      responses:
+        "201":
+          description: "The import, and the reconciliation unless `reconcile` was `false`."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ImportedRegister"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/assets/{id}/registers/{registerId}:
+    delete:
+      tags: [Books]
+      operationId: deleteRegister
+      summary: "Delete a register and its runs"
+      description: "Deletes the register and every reconciliation run against it. A register that is not this asset's is `404`."
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+        - $ref: "#/components/parameters/RegisterId"
+      responses:
+        "200":
+          description: "The register is gone."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/assets/{id}/journal:
+    post:
+      tags: [Books]
+      operationId: importJournal
+      summary: "Import the register's journal"
+      description: |
+        Imports the register side's transaction journal (CSV). An entry whose `ref` already
+        exists for the asset replaces the earlier one, so overlapping exports can be re-imported.
+        Once a journal is loaded, a reconciliation also compares movements. The body limit is
+        10 MiB.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csv]
+              properties:
+                csv:
+                  type: string
+              additionalProperties: false
+      responses:
+        "201":
+          description: "What was loaded and what was rejected."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/JournalImport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/assets/{id}/instructions:
+    post:
+      tags: [Controls]
+      operationId: importInstructions
+      summary: "Import control instructions"
+      description: |
+        Imports the instructions (CSV) that authorise, freeze, unfreeze or claw back holdings.
+        An instruction whose `ref` already exists replaces the earlier one. The controls log
+        matches freezes, authorisations and clawbacks against these. The body limit is 10 MiB.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [csv]
+              properties:
+                csv:
+                  type: string
+              additionalProperties: false
+      responses:
+        "201":
+          description: "What was loaded and what was rejected."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/InstructionsImport"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/assets/{id}/reconciliations:
+    parameters:
+      - $ref: "#/components/parameters/ConcordOrg"
+      - $ref: "#/components/parameters/AssetRef"
+    get:
+      tags: [Reconciliation]
+      operationId: listReconciliations
+      summary: "Reconciliation runs"
+      description: "The newest 200 runs for the asset, newest first, with their summaries and open-break counts."
+      responses:
+        "200":
+          description: "The runs."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/RunSummary"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+    post:
+      tags: [Reconciliation]
+      operationId: reconcile
+      summary: "Reconcile a register"
+      description: |
+        Reconciles the named register, or the latest one, against the chain at its as-of time.
+        It first tries to sync the asset; a failure there becomes a warning on the run, not an
+        error. An empty body reconciles the latest register; `registerId` picks another. Fails
+        with `404` when no register has been imported.
+
+        A run that finds breaks is still `201`: read `status`.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                registerId:
+                  type: integer
+              additionalProperties: false
+      responses:
+        "201":
+          description: "The run."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/reconciliations/{id}:
+    get:
+      tags: [Reconciliation]
+      operationId: getReconciliation
+      summary: "One reconciliation run"
+      description: "The run, with its lines, movement comparison, breaks and their sign-off states."
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/ReconciliationId"
+      responses:
+        "200":
+          description: "The run."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Run"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/assets/{id}/actions:
+    parameters:
+      - $ref: "#/components/parameters/ConcordOrg"
+      - $ref: "#/components/parameters/AssetRef"
+    get:
+      tags: [Corporate actions]
+      operationId: listActions
+      summary: "Corporate actions"
+      description: "Newest record time first, each with its state, snapshot and result."
+      responses:
+        "200":
+          description: "The actions."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/Action"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+    post:
+      tags: [Corporate actions]
+      operationId: createAction
+      summary: "Record a corporate action"
+      description: |
+        Records a dividend, split or redemption and reconciles it. Holdings at `recordTime` are
+        the entitlement basis; `windowTo` ends the execution window (open-ended when absent).
+        Until the indexed chain has passed the record time the action is `scheduled` and is
+        reconciled by itself on a later sync.
+
+        A dividend needs `ratePerUnit` and may name `payAsset` (a watched asset on the same
+        network; defaults to the asset itself, paid in kind), `payer` and `rounding`. A split or
+        redemption needs whole-number `num` and `den`; a redemption cannot exceed 1.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ActionInput"
+      responses:
+        "201":
+          description: "The action, reconciled if the chain has passed its record time."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Action"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/actions/{id}:
+    get:
+      tags: [Corporate actions]
+      operationId: getAction
+      summary: "One corporate action"
+      description: "The action with its snapshot, per-holder lines and breaks."
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/ActionId"
+      responses:
+        "200":
+          description: "The action."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Action"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/actions/{id}/reconcile:
+    post:
+      tags: [Corporate actions]
+      operationId: reconcileAction
+      summary: "Reconcile a corporate action"
+      description: |
+        Refreshes both assets from the chain (a failure becomes a warning), freezes the
+        record-date holdings if the chain has passed the record time, and compares the expected
+        entitlements with the flows observed in the execution window. An action whose record
+        time has not been indexed is returned unchanged, still `scheduled`.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/ActionId"
+      responses:
+        "200":
+          description: "The action after the comparison."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Action"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/assets/{id}/controls:
+    get:
+      tags: [Controls]
+      operationId: getControls
+      summary: "The controls log"
+      description: |
+        Every freeze, authorisation change and clawback the ledger emitted, with the
+        instruction issued in the 72 hours before it, instructions that were never executed,
+        and breaks: controls with no instruction, and instructions that were never executed.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      responses:
+        "200":
+          description: "The log."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Controls"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+  /api/assets/{id}/notes:
+    put:
+      tags: [Break notes]
+      operationId: setBreakNote
+      summary: "Acknowledge, resolve or reopen a break"
+      description: |
+        Attaches a sign-off to one break. `scope` is `recon`, `controls`, or `action:<id>` for
+        a corporate action's break. `key` and `fingerprint` come from the break the dashboard
+        is showing. A sign-off holds only while the figures it was written against are
+        unchanged; when the break moves, it reopens and the note is shown as stale. Who signed
+        is always the session's user, never the caller.
+
+        `acknowledged` and `resolved` need a non-empty note; `open` reopens the break and may
+        clear it. Notes are limited to 4000 characters, `key` and `fingerprint` to 500.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/NoteInput"
+      responses:
+        "200":
+          description: "The note is recorded."
+          headers:
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Ok"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /api/assets/{id}/export:
+    get:
+      tags: [Audit export]
+      operationId: exportAuditPack
+      summary: "The audit pack, or one section of it as CSV"
+      description: |
+        Without `section`, answers the audit pack: asset details, period, holdings,
+        reconciliation runs, corporate actions, controls and events, with `generatedAt`, a
+        `generator` string and a `sha256` digest over the content. That JSON is the artifact
+        auditors keep; its shape is published as `docs/audit-pack.schema.json` (v1).
+
+        With `section`, answers one section as CSV: `holdings`, `events`, `controls` or
+        `breaks`. Anything else is `400`. `from` and `to` bound the period (ISO-8601); without
+        `to` the period ends at the time the asset was last indexed, and without `from` it
+        starts at 1970. `download` asks for a `Content-Disposition: attachment` header.
+      parameters:
+        - $ref: "#/components/parameters/ConcordOrg"
+        - $ref: "#/components/parameters/AssetRef"
+        - name: section
+          in: query
+          schema:
+            type: string
+            enum: [holdings, events, controls, breaks]
+          description: "Write this section as CSV instead of the pack."
+        - name: from
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: to
+          in: query
+          schema:
+            type: string
+            format: date-time
+        - name: download
+          in: query
+          schema:
+            type: string
+          description: "Any value adds an attachment `Content-Disposition`."
+      responses:
+        "200":
+          description: "The pack as JSON, or the section as CSV."
+          headers:
+            Content-Disposition:
+              $ref: "#/components/headers/ContentDisposition"
+            Cache-Control:
+              $ref: "#/components/headers/NoStore"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/AuditPack"
+            text/csv:
+              schema:
+                type: string
+              example: |
+                address,units,share,status,ignored
+                GDNQ,1000.0000000,1,active,false
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          $ref: "#/components/responses/WorkspaceMismatch"
+
+components:
+  securitySchemes:
+    sessionCookie:
+      type: apiKey
+      in: cookie
+      name: __Host-concord_session
+      description: |
+        The session started by sign-in, an accepted invitation, a reset or Google sign-in. The
+        cookie is named `concord_session` when `CONCORD_PUBLIC_URL` is not https, which is only
+        safe on localhost. `SameSite=Strict`, `HttpOnly`, 30 days.
+
+  parameters:
+    ConcordOrg:
+      name: x-concord-org
+      in: header
+      required: false
+      description: |
+        The workspace id this tab is showing. When present and not the session's workspace, the
+        request is refused with `409`. The dashboard sends it on every workspace call.
+      schema:
+        type: string
+    AssetRef:
+      name: id
+      in: path
+      required: true
+      description: |
+        A contract id, or an asset code when exactly one watched asset in the workspace carries
+        that code (case-insensitive). Two assets with the same code is `400`.
+      schema:
+        type: string
+    InviteId:
+      name: inviteId
+      in: path
+      required: true
+      schema:
+        type: string
+    UserId:
+      name: userId
+      in: path
+      required: true
+      schema:
+        type: string
+    RegisterId:
+      name: registerId
+      in: path
+      required: true
+      schema:
+        type: integer
+    ReconciliationId:
+      name: id
+      in: path
+      required: true
+      description: "The reconciliation run's id."
+      schema:
+        type: integer
+    ActionId:
+      name: id
+      in: path
+      required: true
+      description: "The corporate action's id."
+      schema:
+        type: integer
+
+  headers:
+    NoStore:
+      description: "Every API response is uncacheable."
+      schema:
+        type: string
+        const: no-store
+    RetryAfter:
+      description: "Seconds until the rate limit resets."
+      schema:
+        type: integer
+        minimum: 1
+    SessionCookie:
+      description: "The session cookie; its value is not shown to scripts."
+      schema:
+        type: string
+    OAuthCookie:
+      description: "The signed, short-lived Google sign-in state cookie."
+      schema:
+        type: string
+    Location:
+      description: "Where the response sends the browser."
+      schema:
+        type: string
+        format: uri
+    ContentDisposition:
+      description: "Set to `attachment` when the response is a download."
+      schema:
+        type: string
+        pattern: '^attachment; filename="[^"]+"$'
+
+  responses:
+    BadRequest:
+      description: "A field is missing, invalid, or the request cannot be honoured as asked."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Unauthorized:
+      description: "No session, or the sign-in details are wrong."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Sign in to continue.
+    Forbidden:
+      description: "Not allowed, or the request did not come from the Concord dashboard."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    NotFound:
+      description: "The workspace, asset, register, run, action or route does not exist."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: not found
+    Conflict:
+      description: "An account with that email already exists."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    WorkspaceMismatch:
+      description: "The `x-concord-org` header names a different workspace than the session."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: This tab is showing a different workspace. Reload it.
+    PayloadTooLarge:
+      description: "The request body is over the limit for this route."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: That upload is too large.
+    TooManyRequests:
+      description: "Too many attempts. The message says how long to wait."
+      headers:
+        Retry-After:
+          $ref: "#/components/headers/RetryAfter"
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+          example:
+            error: Too many attempts. Try again in 30 seconds.
+    BadGateway:
+      description: "Stellar RPC or Horizon could not be reached, or answered with an error."
+      headers:
+        Cache-Control:
+          $ref: "#/components/headers/NoStore"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+
+  schemas:
+    Network:
+      type: string
+      enum: [mainnet, testnet]
+      description: "A Stellar network the server reads."
+
+    EventKind:
+      type: string
+      enum: [transfer, mint, burn, clawback, set_authorized]
+      description: "The CAP-67 event types, emitted by classic assets and Soroban tokens alike."
+
+    Error:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: string
+          description: "A sentence to show the person. Internal detail stays in the server log."
+      additionalProperties: false
+
+    Ok:
+      type: object
+      required: [ok]
+      properties:
+        ok:
+          type: boolean
+          const: true
+      additionalProperties: false
+
+    AuthConfig:
+      type: object
+      required: [signup, google, ephemeral, networks, defaultNetwork]
+      properties:
+        signup:
+          type: string
+          enum: [open, code]
+          description: "`open` lets anyone create a workspace; `code` needs one from the operator."
+        google:
+          type: boolean
+          description: "Google sign-in is configured on this server."
+        ephemeral:
+          type: boolean
+          description: "The host erases accounts, uploads and sign-offs on restart."
+        networks:
+          type: array
+          minItems: 1
+          items:
+            $ref: "#/components/schemas/Network"
+        defaultNetwork:
+          $ref: "#/components/schemas/Network"
+      additionalProperties: false
+
+    Role:
+      type: string
+      enum: [owner, member]
+      description: |
+        Owners invite and remove people, stop watching assets, rename and delete the workspace
+        and change roles. Members do everything else, including signing off breaks.
+
+    Me:
+      type: object
+      required: [user, org, role, orgs]
+      properties:
+        user:
+          type: object
+          required: [id, email, name, hasPassword, hasGoogle]
+          properties:
+            id:
+              type: string
+            email:
+              type: string
+              format: email
+            name:
+              type: string
+            hasPassword:
+              type: boolean
+            hasGoogle:
+              type: boolean
+          additionalProperties: false
+        org:
+          type: object
+          required: [id, name]
+          properties:
+            id:
+              type: string
+            name:
+              type: string
+          additionalProperties: false
+        role:
+          $ref: "#/components/schemas/Role"
+        orgs:
+          type: array
+          description: "Every workspace the account belongs to, including this one."
+          items:
+            type: object
+            required: [id, name, role]
+            properties:
+              id:
+                type: string
+              name:
+                type: string
+              role:
+                $ref: "#/components/schemas/Role"
+            additionalProperties: false
+      additionalProperties: false
+
+    SignUp:
+      type: object
+      required: [email, name, password, orgName]
+      properties:
+        email:
+          type: string
+          format: email
+        name:
+          type: string
+          maxLength: 80
+        password:
+          type: string
+          minLength: 10
+          maxLength: 200
+        orgName:
+          type: string
+          maxLength: 80
+        code:
+          type: string
+          description: "The one-time code when `CONCORD_SIGNUP=code`."
+      additionalProperties: false
+
+    Team:
+      type: object
+      required: [members, invites]
+      properties:
+        members:
+          type: array
+          items:
+            type: object
+            required: [id, email, name, role, joinedAt]
+            properties:
+              id:
+                type: string
+              email:
+                type: string
+                format: email
+              name:
+                type: string
+              role:
+                $ref: "#/components/schemas/Role"
+              joinedAt:
+                type: string
+                format: date-time
+            additionalProperties: false
+        invites:
+          type: array
+          description: "Pending invitations. Empty for a member."
+          items:
+            $ref: "#/components/schemas/Invite"
+      additionalProperties: false
+
+    Invite:
+      type: object
+      required: [id, email, role, createdAt, expiresAt]
+      properties:
+        id:
+          type: string
+        email:
+          type: string
+          format: email
+        role:
+          $ref: "#/components/schemas/Role"
+        createdAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+
+    CreatedInvite:
+      allOf:
+        - $ref: "#/components/schemas/Invite"
+        - type: object
+          required: [link]
+          properties:
+            link:
+              type: string
+              format: uri
+              description: "The invitation link, returned once and not stored in recoverable form."
+      description: "The invitation with its one-time link."
+
+    InviteLookup:
+      type: object
+      required: [org, email, role, hasAccount]
+      properties:
+        org:
+          type: string
+          description: "The workspace's name."
+        email:
+          type: string
+          format: email
+        role:
+          $ref: "#/components/schemas/Role"
+        hasAccount:
+          type: boolean
+          description: "Whether that address already has an account."
+      additionalProperties: false
+
+    Candidate:
+      type: object
+      required: [asset, code, issuer, contractId, trustlines, authorizedUnits, authRequired, authRevocable, clawbackEnabled]
+      properties:
+        asset:
+          type: string
+          description: "`CODE:ISSUER`, ready to watch."
+        code:
+          type: string
+        issuer:
+          type: string
+        contractId:
+          type: string
+        trustlines:
+          type: integer
+        authorizedUnits:
+          type: string
+          description: "Total units on authorised trustlines, in whole units."
+        authRequired:
+          type: boolean
+        authRevocable:
+          type: boolean
+        clawbackEnabled:
+          type: boolean
+      additionalProperties: false
+
+    AssetRecord:
+      type: object
+      required: [id, network, code, name, decimals, state, startMode, ignore, createdAt]
+      properties:
+        id:
+          type: string
+          description: "The contract id."
+        network:
+          $ref: "#/components/schemas/Network"
+        code:
+          type: string
+        issuer:
+          type: string
+          description: "Absent for a Soroban token that is not a classic asset's contract."
+        name:
+          type: string
+        decimals:
+          type: integer
+          minimum: 0
+          maximum: 18
+        state:
+          type: string
+          enum: [indexing, ready]
+          description: "`indexing` until opening balances and the starting point are in."
+        startMode:
+          type: string
+          enum: [baseline, ledger, window]
+          description: "Opening balances from Horizon, a ledger the caller named, or the oldest the RPC holds."
+        startLedger:
+          type: integer
+        baselineLedger:
+          type: integer
+        historyFrom:
+          type: string
+          format: date-time
+          description: "With `startMode: window`, roughly when the indexed history begins."
+        cursor:
+          type: string
+          description: "The RPC paging cursor of the last indexed event."
+        syncedLedger:
+          type: integer
+        syncedAt:
+          type: string
+          format: date-time
+        syncError:
+          type: string
+          description: "Why the last indexing pass failed; cleared by the next one that succeeds."
+        syncErrorAt:
+          type: string
+          format: date-time
+        ignore:
+          type: array
+          items:
+            type: string
+          description: "Addresses left out of reconciliation."
+        createdAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+
+    AssetSummary:
+      allOf:
+        - $ref: "#/components/schemas/AssetRecord"
+        - type: object
+          required: [supply, holderCount, eventCount, incomplete, lastRun, openBreaks]
+          properties:
+            supply:
+              type: string
+              description: "Total units on the chain, in whole units."
+            holderCount:
+              type: integer
+            eventCount:
+              type: integer
+            incomplete:
+              type: boolean
+              description: "Some holder's balance is negative, so the indexed history is incomplete."
+            lastRun:
+              description: "The latest reconciliation, or `null`."
+              oneOf:
+                - $ref: "#/components/schemas/LastRun"
+                - type: "null"
+            openBreaks:
+              type: object
+              required: [reconciliation, controls, actions]
+              properties:
+                reconciliation:
+                  type: integer
+                controls:
+                  type: integer
+                actions:
+                  type: integer
+              additionalProperties: false
+      description: "A watched asset with the headline figures the dashboard lists."
+
+    LastRun:
+      type: object
+      required: [id, asOf, status, openBreaks]
+      properties:
+        id:
+          type: integer
+        asOf:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [clean, breaks]
+        openBreaks:
+          type: integer
+      additionalProperties: false
+
+    Overview:
+      type: object
+      required: [networks, assets]
+      properties:
+        networks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Network"
+        assets:
+          type: array
+          items:
+            $ref: "#/components/schemas/AssetSummary"
+      additionalProperties: false
+
+    WatchRequest:
+      type: object
+      required: [network, asset]
+      properties:
+        network:
+          $ref: "#/components/schemas/Network"
+        asset:
+          type: string
+          description: "`CODE:ISSUER` for a classic asset, or a contract id (`C...`) for a token."
+        name:
+          type: string
+          maxLength: 120
+        decimals:
+          type: integer
+          minimum: 0
+          maximum: 18
+          description: "Contract tokens only, and only when the contract does not state them."
+        ignore:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+            maxLength: 80
+          description: "Addresses outside the register, such as the issuer's distribution account."
+      additionalProperties: false
+
+    Holding:
+      type: object
+      required: [address, units, share, status, ignored]
+      properties:
+        address:
+          type: string
+        units:
+          type: string
+        share:
+          type: number
+          description: "Fraction of supply, for example 0.25 for a quarter."
+        status:
+          type: ["string", "null"]
+          enum: [active, frozen, null]
+          description: "`null` when the chain has not said whether the holder is authorised."
+        ignored:
+          type: boolean
+      additionalProperties: false
+
+    Holdings:
+      type: object
+      required: [asOf, ledger, supply, holderCount, incomplete, holders]
+      properties:
+        asOf:
+          type: ["string", "null"]
+          format: date-time
+          description: "The point in time; `null` before the first sync."
+        ledger:
+          type: integer
+          description: "Last ledger with an applied event, or the baseline ledger."
+        supply:
+          type: string
+        holderCount:
+          type: integer
+        incomplete:
+          type: array
+          description: "Holders whose balance went negative."
+          items:
+            type: string
+        holders:
+          type: array
+          items:
+            $ref: "#/components/schemas/Holding"
+      additionalProperties: false
+
+    ChainEvent:
+      type: object
+      required: [id, kind, ledger, closedAt, txHash, from, to, units, authorized]
+      properties:
+        id:
+          type: string
+        kind:
+          $ref: "#/components/schemas/EventKind"
+        ledger:
+          type: integer
+        closedAt:
+          type: string
+          format: date-time
+        txHash:
+          type: string
+        from:
+          type: ["string", "null"]
+        to:
+          type: ["string", "null"]
+        units:
+          type: ["string", "null"]
+          description: "`null` for `set_authorized`, which moves no units."
+        authorized:
+          type: ["boolean", "null"]
+          description: "Set for `set_authorized`."
+      additionalProperties: false
+
+    Issue:
+      type: object
+      required: [line, message]
+      properties:
+        line:
+          type: integer
+        message:
+          type: string
+      additionalProperties: false
+
+    RegisterFile:
+      type: object
+      required: [id, asOf, source, sha256, positions, issues, importedBy, importedAt]
+      properties:
+        id:
+          type: integer
+        asOf:
+          type: string
+          format: date-time
+        source:
+          type: string
+        sha256:
+          type: string
+          description: "SHA-256 of the uploaded CSV."
+        positions:
+          type: integer
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/Issue"
+        importedBy:
+          type: ["string", "null"]
+          description: "The person who imported it, as `Name <email>`."
+        importedAt:
+          type: string
+          format: date-time
+      additionalProperties: false
+
+    ImportedRegister:
+      type: object
+      required: [registerId, asOf, positions, issues, run]
+      properties:
+        registerId:
+          type: integer
+        asOf:
+          type: string
+          format: date-time
+        positions:
+          type: integer
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/Issue"
+        run:
+          description: "The reconciliation of the import, or `null` when `reconcile` was `false`."
+          oneOf:
+            - $ref: "#/components/schemas/Run"
+            - type: "null"
+      additionalProperties: false
+
+    JournalImport:
+      type: object
+      required: [entries, issues]
+      properties:
+        entries:
+          type: integer
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/Issue"
+      additionalProperties: false
+
+    InstructionsImport:
+      type: object
+      required: [instructions, issues]
+      properties:
+        instructions:
+          type: integer
+        issues:
+          type: array
+          items:
+            $ref: "#/components/schemas/Issue"
+      additionalProperties: false
+
+    Break:
+      type: object
+      required:
+        - scope
+        - type
+        - severity
+        - key
+        - fingerprint
+        - message
+        - noteScope
+        - status
+        - note
+        - noteAuthor
+        - noteAt
+        - noteStale
+      properties:
+        scope:
+          type: string
+          description: "`position`, `movement`, `control` or `distribution`."
+        type:
+          type: string
+          description: "The break type, for example `QUANTITY_MISMATCH` or `STATUS_MISMATCH:<address>`."
+        severity:
+          type: string
+          enum: [high, medium, low]
+        key:
+          type: string
+          description: "The break's stable identity; sign-offs attach to it."
+        fingerprint:
+          type: string
+          description: "The figures the break was written against."
+        message:
+          type: string
+        firstSeen:
+          type: string
+          format: date-time
+        address:
+          type: ["string", "null"]
+        holderIds:
+          type: array
+          items:
+            type: string
+        ref:
+          type: ["string", "null"]
+        txHash:
+          type: ["string", "null"]
+        eventId:
+          type: ["string", "null"]
+        chainUnits:
+          type: ["string", "null"]
+        registerUnits:
+          type: ["string", "null"]
+        expected:
+          type: string
+        observed:
+          type: string
+        difference:
+          type: ["string", "null"]
+        noteScope:
+          type: string
+          description: "`recon`, `controls` or `action:<id>`."
+        status:
+          type: string
+          enum: [open, acknowledged, resolved]
+        note:
+          type: ["string", "null"]
+        noteAuthor:
+          type: ["string", "null"]
+        noteAt:
+          type: ["string", "null"]
+          format: date-time
+        noteStale:
+          type: boolean
+          description: "The break has moved since the note was written."
+      additionalProperties: false
+
+    RunLine:
+      type: object
+      required: [address, holderIds, chainUnits, registerUnits, difference, chainStatus, registerStatus, matched]
+      properties:
+        address:
+          type: string
+        holderIds:
+          type: array
+          items:
+            type: string
+        chainUnits:
+          type: ["string", "null"]
+        registerUnits:
+          type: ["string", "null"]
+        difference:
+          type: ["string", "null"]
+        chainStatus:
+          type: ["string", "null"]
+        registerStatus:
+          type: ["string", "null"]
+        matched:
+          type: boolean
+      additionalProperties: false
+
+    Movement:
+      type: object
+      required: [from, to, events, entries, matched]
+      properties:
+        from:
+          type: ["string", "null"]
+          format: date-time
+          description: "End of the previous register's period; `null` for the first register."
+        to:
+          type: string
+          format: date-time
+        events:
+          type: integer
+        entries:
+          type: integer
+        matched:
+          type: integer
+      additionalProperties: false
+
+    RunSummary:
+      type: object
+      required: [id, asOf, createdAt, status, openBreaks]
+      properties:
+        id:
+          type: integer
+        asOf:
+          type: string
+          format: date-time
+        createdAt:
+          type: string
+          format: date-time
+        status:
+          type: string
+          enum: [clean, breaks]
+        chainBehind:
+          type: boolean
+        summary:
+          type: object
+          description: "The run's summary figures; see `Run`."
+        openBreaks:
+          type: integer
+      additionalProperties: false
+
+    Run:
+      type: object
+      required:
+        - id
+        - assetId
+        - createdAt
+        - registerId
+        - registerSha256
+        - asOf
+        - chainLedger
+        - chainBehind
+        - warnings
+        - status
+        - summary
+        - lines
+        - movement
+        - breaks
+        - openBreaks
+      properties:
+        id:
+          type: integer
+        assetId:
+          type: string
+        createdAt:
+          type: string
+          format: date-time
+        registerId:
+          type: integer
+        registerSha256:
+          type: string
+        asOf:
+          type: string
+          format: date-time
+        chainLedger:
+          type: integer
+        chainSyncedAt:
+          type: ["string", "null"]
+          format: date-time
+        chainBehind:
+          type: boolean
+          description: "The indexed chain had not reached the register's as-of time."
+        warnings:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+          enum: [clean, breaks]
+        summary:
+          type: object
+          required:
+            - chainSupply
+            - registerTotal
+            - supplyDifference
+            - unmappedUnits
+            - grossDifference
+            - chainHolders
+            - registerHolders
+            - lines
+            - matchedLines
+            - breakCount
+          properties:
+            chainSupply:
+              type: ["string", "null"]
+            registerTotal:
+              type: ["string", "null"]
+            supplyDifference:
+              type: ["string", "null"]
+            unmappedUnits:
+              type: ["string", "null"]
+            grossDifference:
+              type: ["string", "null"]
+            chainHolders:
+              type: integer
+            registerHolders:
+              type: integer
+            lines:
+              type: integer
+            matchedLines:
+              type: integer
+            breakCount:
+              type: integer
+          additionalProperties: true
+        lines:
+          type: array
+          items:
+            $ref: "#/components/schemas/RunLine"
+        movement:
+          description: "The movement comparison, when a journal is loaded."
+          oneOf:
+            - $ref: "#/components/schemas/Movement"
+            - type: "null"
+        breaks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Break"
+        openBreaks:
+          type: integer
+      additionalProperties: false
+
+    ActionSnapshot:
+      type: object
+      required: [ledger, takenAt, holderCount, holders]
+      properties:
+        ledger:
+          type: integer
+        takenAt:
+          type: string
+          format: date-time
+        holderCount:
+          type: integer
+        holders:
+          type: array
+          description: "Holdings frozen at the record time."
+          items:
+            type: object
+            required: [address, units]
+            properties:
+              address:
+                type: string
+              units:
+                type: string
+            additionalProperties: false
+      additionalProperties: false
+
+    ActionLine:
+      type: object
+      required: [address, basis, expected, observed, difference, txHashes, status]
+      properties:
+        address:
+          type: string
+        basis:
+          type: string
+          description: "Units held at the record time."
+        expected:
+          type: string
+        observed:
+          type: string
+        difference:
+          type: string
+        txHashes:
+          type: array
+          items:
+            type: string
+        status:
+          type: string
+      additionalProperties: false
+
+    ActionResult:
+      type: object
+      required: [reconciledThrough, warnings, flowAsset, summary, lines, breaks]
+      properties:
+        reconciledThrough:
+          type: ["string", "null"]
+          format: date-time
+        warnings:
+          type: array
+          items:
+            type: string
+        flowAsset:
+          type: object
+          required: [id, code]
+          properties:
+            id:
+              type: string
+            code:
+              type: string
+          additionalProperties: false
+        summary:
+          type: object
+          required: [holders, expectedTotal, observedTotal, difference, breakCount]
+          properties:
+            holders:
+              type: integer
+            expectedTotal:
+              type: string
+            observedTotal:
+              type: string
+            difference:
+              type: string
+            breakCount:
+              type: integer
+          additionalProperties: false
+        lines:
+          type: array
+          items:
+            $ref: "#/components/schemas/ActionLine"
+        breaks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Break"
+      additionalProperties: false
+
+    Action:
+      type: object
+      required:
+        - id
+        - assetId
+        - type
+        - label
+        - recordTime
+        - params
+        - createdAt
+        - reconciledAt
+        - state
+        - snapshot
+        - result
+        - openBreaks
+      properties:
+        id:
+          type: integer
+        assetId:
+          type: string
+        type:
+          type: string
+          enum: [dividend, split, redemption]
+        label:
+          type: string
+        recordTime:
+          type: string
+          format: date-time
+        params:
+          type: object
+          description: "The recorded terms, for example `ratePerUnit`, `payAsset`, `payer`, `rounding`, `num`, `den`, `exclude`, `windowTo`."
+          additionalProperties: true
+        createdAt:
+          type: string
+          format: date-time
+        reconciledAt:
+          type: ["string", "null"]
+          format: date-time
+        state:
+          type: string
+          enum: [scheduled, pending, clean, breaks]
+          description: "`scheduled` until the indexed chain passes the record time."
+        snapshot:
+          description: "The record-date holdings, or `null` while the action is scheduled."
+          oneOf:
+            - $ref: "#/components/schemas/ActionSnapshot"
+            - type: "null"
+        result:
+          description: "The comparison, or `null` before it has run."
+          oneOf:
+            - $ref: "#/components/schemas/ActionResult"
+            - type: "null"
+        openBreaks:
+          type: integer
+      additionalProperties: false
+
+    ActionInput:
+      type: object
+      required: [type, recordTime]
+      properties:
+        type:
+          type: string
+          enum: [dividend, split, redemption]
+        label:
+          type: string
+          maxLength: 120
+        recordTime:
+          type: string
+          format: date-time
+          description: "Holdings at this instant are the entitlement basis."
+        windowTo:
+          type: string
+          format: date-time
+          description: "End of the execution window; open-ended when absent."
+        exclude:
+          type: array
+          maxItems: 500
+          items:
+            type: string
+        ratePerUnit:
+          type: string
+          pattern: '^\d+(\.\d+)?$'
+          description: "Dividend only. Pay-asset units per whole unit held."
+        payAsset:
+          type: string
+          description: "Dividend only. A watched asset on the same network; defaults to the asset itself."
+        payer:
+          type: string
+          maxLength: 80
+          description: "Dividend only. The paying agent."
+        rounding:
+          type: string
+          enum: [floor, half-up]
+          default: floor
+          description: "Dividend only."
+        num:
+          type: string
+          pattern: '^\d+$'
+          description: "Split and redemption. The numerator of the ratio."
+        den:
+          type: string
+          pattern: '^\d+$'
+          description: "Split and redemption. The denominator of the ratio."
+      additionalProperties: false
+
+    Instruction:
+      type: object
+      required: [ref, type, account, units, issuedAt, approvedBy, reason]
+      properties:
+        ref:
+          type: string
+        type:
+          type: string
+          enum: [authorize, freeze, unfreeze, clawback]
+        account:
+          type: string
+        units:
+          type: ["string", "null"]
+        issuedAt:
+          type: string
+          format: date-time
+        approvedBy:
+          type: ["string", "null"]
+        reason:
+          type: ["string", "null"]
+      additionalProperties: false
+
+    ControlRecord:
+      type: object
+      required: [eventId, type, account, units, ledger, closedAt, txHash, instruction]
+      properties:
+        eventId:
+          type: string
+        type:
+          type: string
+          description: "`set_authorized` or `clawback`."
+        account:
+          type: string
+        units:
+          type: ["string", "null"]
+        ledger:
+          type: integer
+        closedAt:
+          type: string
+          format: date-time
+        txHash:
+          type: string
+        instruction:
+          description: "The instruction issued in the 72 hours before the control, or `null`."
+          oneOf:
+            - $ref: "#/components/schemas/Instruction"
+            - type: "null"
+      additionalProperties: false
+
+    Controls:
+      type: object
+      required: [asOf, summary, records, pending, breaks, openBreaks]
+      properties:
+        asOf:
+          type: ["string", "null"]
+          format: date-time
+        summary:
+          type: object
+          required: [controls, instructed, uninstructed, unexecuted, pending]
+          properties:
+            controls:
+              type: integer
+            instructed:
+              type: integer
+            uninstructed:
+              type: integer
+            unexecuted:
+              type: integer
+            pending:
+              type: integer
+          additionalProperties: false
+        records:
+          type: array
+          description: "Newest first."
+          items:
+            $ref: "#/components/schemas/ControlRecord"
+        pending:
+          type: array
+          description: "Instructions that have not been executed."
+          items:
+            $ref: "#/components/schemas/Instruction"
+        breaks:
+          type: array
+          items:
+            $ref: "#/components/schemas/Break"
+        openBreaks:
+          type: integer
+      additionalProperties: false
+
+    NoteInput:
+      type: object
+      required: [scope, key, fingerprint, status]
+      properties:
+        scope:
+          type: string
+          description: '`recon`, `controls`, or `action:<id>` for a corporate action break.'
+        key:
+          type: string
+          maxLength: 500
+        fingerprint:
+          type: string
+          maxLength: 500
+        status:
+          type: string
+          enum: [open, acknowledged, resolved]
+        note:
+          type: string
+          maxLength: 4000
+          description: "Required when acknowledging or resolving."
+      additionalProperties: false
+
+    AuditPack:
+      type: object
+      required:
+        - generatedAt
+        - generator
+        - sha256
+        - asset
+        - period
+        - holdings
+        - reconciliations
+        - corporateActions
+        - controls
+        - events
+      properties:
+        generatedAt:
+          type: string
+          format: date-time
+        generator:
+          type: string
+          example: concord/0.1.0
+        sha256:
+          type: string
+          description: "Digest over the content that follows."
+        asset:
+          type: object
+          required:
+            - id
+            - network
+            - code
+            - issuer
+            - name
+            - decimals
+            - indexedFromLedger
+            - baselineLedger
+            - historyFrom
+            - indexedToLedger
+            - indexedTo
+            - ignoredAddresses
+          properties:
+            id:
+              type: string
+            network:
+              $ref: "#/components/schemas/Network"
+            code:
+              type: string
+            issuer:
+              type: ["string", "null"]
+            name:
+              type: string
+            decimals:
+              type: integer
+            indexedFromLedger:
+              type: ["integer", "null"]
+            baselineLedger:
+              type: ["integer", "null"]
+            historyFrom:
+              type: ["string", "null"]
+              format: date-time
+            indexedToLedger:
+              type: ["integer", "null"]
+            indexedTo:
+              type: ["string", "null"]
+              format: date-time
+            ignoredAddresses:
+              type: array
+              items:
+                type: string
+          additionalProperties: false
+        period:
+          type: object
+          required: [from, to]
+          properties:
+            from:
+              type: string
+              format: date-time
+            to:
+              type: string
+              format: date-time
+          additionalProperties: false
+        holdings:
+          $ref: "#/components/schemas/Holdings"
+        reconciliations:
+          type: array
+          items:
+            $ref: "#/components/schemas/Run"
+        corporateActions:
+          type: array
+          items:
+            $ref: "#/components/schemas/Action"
+        controls:
+          allOf:
+            - $ref: "#/components/schemas/Controls"
+            - type: object
+              description: "Records are limited to the period."
+        events:
+          type: array
+          items:
+            $ref: "#/components/schemas/ChainEvent"
+      additionalProperties: false

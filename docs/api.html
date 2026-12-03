@@ -1,0 +1,99 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Concord HTTP API</title>
+    <link rel="stylesheet" href="https://unpkg.com/swagger-ui-dist@5/swagger-ui.css" />
+    <style>
+      :root {
+        color-scheme: light dark;
+        --ink: #12161d;
+        --paper: #f7f8fa;
+        --muted: #5b6472;
+      }
+      @media (prefers-color-scheme: dark) {
+        :root {
+          --ink: #e8eaee;
+          --paper: #12161d;
+          --muted: #9aa3b2;
+        }
+      }
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font: 16px/1.5 ui-sans-serif, system-ui, sans-serif;
+      }
+      header {
+        padding: 1.5rem 2rem 0;
+      }
+      header p {
+        margin: 0.35rem 0 0;
+        color: var(--muted);
+        max-width: 70ch;
+      }
+      header a {
+        color: inherit;
+      }
+      #swagger-ui .topbar {
+        display: none;
+      }
+      #fallback {
+        display: none;
+        margin: 2rem;
+        padding: 1rem 1.25rem;
+        border: 1px solid currentColor;
+        border-radius: 6px;
+        max-width: 70ch;
+      }
+      #fallback.is-visible {
+        display: block;
+      }
+    </style>
+  </head>
+  <body>
+    <header>
+      <h1>Concord HTTP API</h1>
+      <p>
+        OpenAPI 3.1 reference for the API behind the dashboard. The same document is
+        <a href="./openapi.yaml">docs/openapi.yaml</a>; this page only renders it.
+      </p>
+    </header>
+
+    <div id="fallback">
+      The viewer could not be loaded (it needs network access to unpkg.com for Swagger UI).
+      Read <a href="./openapi.yaml">docs/openapi.yaml</a> directly instead, or open this page
+      where the viewer is reachable.
+    </div>
+
+    <div id="swagger-ui"></div>
+
+    <script src="https://unpkg.com/swagger-ui-dist@5/swagger-ui-bundle.js" crossorigin="anonymous"></script>
+    <script>
+      (function () {
+        var fallback = document.getElementById("fallback");
+        if (!window.SwaggerUIBundle) {
+          fallback.className = "is-visible";
+          return;
+        }
+        window.SwaggerUIBundle({
+          url: "./openapi.yaml",
+          dom_id: "#swagger-ui",
+          deepLinking: true,
+          displayRequestDuration: true,
+          filter: true,
+          tryItOutEnabled: false,
+          presets: [window.SwaggerUIBundle.presets.apis],
+          layout: "BaseLayout",
+          onComplete: function () {
+            fallback.className = "";
+          },
+          onFailure: function () {
+            fallback.className = "is-visible";
+          }
+        });
+      })();
+    </script>
+  </body>
+</html>
